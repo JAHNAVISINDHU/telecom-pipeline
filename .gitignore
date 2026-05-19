@@ -1,0 +1,7 @@
+output/*/*/
+data/cdr_data.csv
+__pycache__/
+*.pyc
+*.pyo
+.env
+*.log

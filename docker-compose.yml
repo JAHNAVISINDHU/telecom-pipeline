@@ -1,0 +1,223 @@
+services:
+
+  # ── Data Generator ────────────────────────────────────────────────────────────
+  data-generator:
+    image: python:3.11-slim
+    container_name: data-generator
+    volumes:
+      - ./data:/data
+    command: >
+      bash -c "
+        echo 'Installing dependencies...' &&
+        pip install --quiet faker &&
+        echo 'Generating 2.1M CDR records (takes ~2-3 min)...' &&
+        python /data/generate_records.py &&
+        echo 'Data generation COMPLETE.'
+      "
+    healthcheck:
+      test: ["CMD", "test", "-f", "/data/cdr_data.csv"]
+      interval: 30s
+      timeout: 10s
+      retries: 5
+      start_period: 180s
+
+  # ── Hadoop Namenode ────────────────────────────────────────────────────────────
+  namenode:
+    image: bde2020/hadoop-namenode:2.0.0-hadoop3.2.1-java8
+    container_name: namenode
+    hostname: namenode
+    environment:
+      CLUSTER_NAME: telecom-cluster
+      CORE_CONF_fs_defaultFS: hdfs://namenode:9000
+      CORE_CONF_hadoop_http_staticuser_user: root
+      HDFS_CONF_dfs_replication: 1
+      HDFS_CONF_dfs_namenode_datanode_registration_ip___hostname___check: "false"
+    ports:
+      - "9870:9870"
+      - "9000:9000"
+    volumes:
+      - hadoop_namenode:/hadoop/dfs/name
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:9870"]
+      interval: 30s
+      timeout: 10s
+      retries: 5
+      start_period: 60s
+
+  # ── Hadoop Datanode ────────────────────────────────────────────────────────────
+  datanode:
+    image: bde2020/hadoop-datanode:2.0.0-hadoop3.2.1-java8
+    container_name: datanode
+    hostname: datanode
+    environment:
+      SERVICE_PRECONDITION: "namenode:9870"
+      CORE_CONF_fs_defaultFS: hdfs://namenode:9000
+      HDFS_CONF_dfs_replication: 1
+    volumes:
+      - hadoop_datanode:/hadoop/dfs/data
+    depends_on:
+      namenode:
+        condition: service_healthy
+
+  # ── Spark Master ───────────────────────────────────────────────────────────────
+  # Using official Apache Spark image (bitnami/spark moved to paid registry)
+  spark-master:
+    image: apache/spark:3.5.6
+    container_name: spark-master
+    hostname: spark-master
+    user: root
+    environment:
+      SPARK_MODE: master
+      SPARK_NO_DAEMONIZE: "true"
+    ports:
+      - "8081:8080"
+      - "7077:7077"
+    volumes:
+      - ./jobs:/opt/spark-apps/jobs
+      - ./data:/data
+      - ./output:/output
+    command: >
+      bash -c "
+        /opt/spark/sbin/start-master.sh --host spark-master --port 7077 --webui-port 8080 &&
+        tail -f /opt/spark/logs/spark--org.apache.spark.deploy.master.Master-*.out 2>/dev/null ||
+        tail -f /dev/null
+      "
+    depends_on:
+      namenode:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:8080"]
+      interval: 30s
+      timeout: 10s
+      retries: 5
+      start_period: 30s
+
+  # ── Spark Worker ───────────────────────────────────────────────────────────────
+  spark-worker:
+    image: apache/spark:3.5.6
+    container_name: spark-worker
+    hostname: spark-worker
+    user: root
+    environment:
+      SPARK_NO_DAEMONIZE: "true"
+    volumes:
+      - ./jobs:/opt/spark-apps/jobs
+      - ./data:/data
+      - ./output:/output
+    command: >
+      bash -c "
+        /opt/spark/sbin/start-worker.sh spark://spark-master:7077 --memory 2g --cores 2 &&
+        tail -f /opt/spark/logs/spark--org.apache.spark.deploy.worker.Worker-*.out 2>/dev/null ||
+        tail -f /dev/null
+      "
+    depends_on:
+      - spark-master
+
+  # ── Airflow Init ───────────────────────────────────────────────────────────────
+  airflow-init:
+    build:
+      context: .
+      dockerfile: Dockerfile.airflow
+    container_name: airflow-init
+    environment:
+      AIRFLOW__CORE__EXECUTOR: SequentialExecutor
+      AIRFLOW__DATABASE__SQL_ALCHEMY_CONN: sqlite:////opt/airflow/airflow.db?check_same_thread=false
+      AIRFLOW__CORE__FERNET_KEY: "ZmDfcTF7_60GrrY167zsiPd67pEvs0aGOv2oasOM1Pg="
+      AIRFLOW__CORE__LOAD_EXAMPLES: "false"
+      AIRFLOW__WEBSERVER__SECRET_KEY: "telecom_pipeline_secret_2024"
+    volumes:
+      - ./dags:/opt/airflow/dags
+      - ./jobs:/opt/airflow/jobs
+      - ./data:/data
+      - ./output:/output
+      - airflow_db:/opt/airflow
+    command: >
+      bash -c "
+        airflow db init &&
+        airflow users create
+          --username admin
+          --password admin
+          --firstname Admin
+          --lastname User
+          --role Admin
+          --email admin@telecom.com || true &&
+        echo 'Airflow init DONE.'
+      "
+    depends_on:
+      data-generator:
+        condition: service_healthy
+    restart: on-failure
+
+  # ── Airflow Webserver ──────────────────────────────────────────────────────────
+  airflow-webserver:
+    build:
+      context: .
+      dockerfile: Dockerfile.airflow
+    container_name: airflow-webserver
+    command: airflow webserver
+    environment:
+      AIRFLOW__CORE__EXECUTOR: SequentialExecutor
+      AIRFLOW__DATABASE__SQL_ALCHEMY_CONN: sqlite:////opt/airflow/airflow.db?check_same_thread=false
+      AIRFLOW__CORE__FERNET_KEY: "ZmDfcTF7_60GrrY167zsiPd67pEvs0aGOv2oasOM1Pg="
+      AIRFLOW__CORE__LOAD_EXAMPLES: "false"
+      AIRFLOW__CORE__DAGS_ARE_PAUSED_AT_CREATION: "false"
+      AIRFLOW__WEBSERVER__SECRET_KEY: "telecom_pipeline_secret_2024"
+      AIRFLOW__WEBSERVER__EXPOSE_CONFIG: "true"
+      AIRFLOW__SCHEDULER__ENABLE_HEALTH_CHECK: "true"
+      SPARK_MASTER_URL: spark://spark-master:7077
+      OUTPUT_BASE_PATH: /output
+    ports:
+      - "8080:8080"
+    volumes:
+      - ./dags:/opt/airflow/dags
+      - ./jobs:/opt/airflow/jobs
+      - ./data:/data
+      - ./output:/output
+      - airflow_db:/opt/airflow
+    depends_on:
+      data-generator:
+        condition: service_healthy
+      airflow-init:
+        condition: service_completed_successfully
+    restart: unless-stopped
+    healthcheck:
+
+      test: ["CMD", "curl", "-f", "http://localhost:8080/health"]
+      interval: 30s
+      timeout: 10s
+      retries: 5
+      start_period: 60s
+
+  # ── Airflow Scheduler ──────────────────────────────────────────────────────────
+  airflow-scheduler:
+    build:
+      context: .
+      dockerfile: Dockerfile.airflow
+    container_name: airflow-scheduler
+    command: airflow scheduler
+    environment:
+      AIRFLOW__CORE__EXECUTOR: SequentialExecutor
+      AIRFLOW__DATABASE__SQL_ALCHEMY_CONN: sqlite:////opt/airflow/airflow.db?check_same_thread=false
+      AIRFLOW__CORE__FERNET_KEY: "ZmDfcTF7_60GrrY167zsiPd67pEvs0aGOv2oasOM1Pg="
+      AIRFLOW__CORE__LOAD_EXAMPLES: "false"
+      AIRFLOW__CORE__DAGS_ARE_PAUSED_AT_CREATION: "false"
+      AIRFLOW__WEBSERVER__SECRET_KEY: "telecom_pipeline_secret_2024"
+      SPARK_MASTER_URL: spark://spark-master:7077
+      OUTPUT_BASE_PATH: /output
+    volumes:
+      - ./dags:/opt/airflow/dags
+      - ./jobs:/opt/airflow/jobs
+      - ./data:/data
+      - ./output:/output
+      - airflow_db:/opt/airflow
+    depends_on:
+      data-generator:
+        condition: service_healthy
+      airflow-init:
+        condition: service_completed_successfully
+    restart: unless-stopped
+
+volumes:
+  hadoop_namenode:
+  hadoop_datanode:
+  airflow_db:
